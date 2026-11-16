@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -1970,13 +1971,13 @@ class Handler(BaseHTTPRequestHandler):
         suffix = Path(original_name).suffix.lower()
         stored_path = UPLOAD_DIR / f"{source_id}{suffix}"
         content = file_item["content"]
-        stored_path.write_bytes(content)
         checksum = hashlib.sha256(content).hexdigest()
         mime_type = file_item["type"] or mimetypes.guess_type(original_name)[0] or "application/octet-stream"
         source_title = safe_title(original_name, title_value)
         created = now_iso()
 
         try:
+            stored_path.write_bytes(content)
             with connect() as conn:
                 existing = conn.execute("SELECT id, title FROM sources WHERE checksum = ?", (checksum,)).fetchone()
                 if existing:
@@ -2043,10 +2044,10 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as exc:
                     add_event(conn, "wiki", "wiki 页面更新失败", str(exc)[:200], project_id)
                 source = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
-            json_response(self, {"duplicate": False, "source": source_summary(source), "chunks": len(chunks)})
         except Exception:
             stored_path.unlink(missing_ok=True)
             raise
+        json_response(self, {"duplicate": False, "source": source_summary(source), "chunks": len(chunks)})
 
     def get_source(self, source_id: str) -> None:
         with connect() as conn:
@@ -2063,15 +2064,18 @@ class Handler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
             if not row:
                 return json_response(self, {"detail": "没有找到这份资料"}, HTTPStatus.NOT_FOUND)
-            Path(row["file_path"]).unlink(missing_ok=True)
             conn.execute(
                 "DELETE FROM chunks_bigram WHERE chunk_id IN (SELECT id FROM chunks WHERE source_id = ?)",
                 (source_id,),
             )
+            conn.execute("DELETE FROM collection_items WHERE item_type = 'source' AND item_id = ?", (source_id,))
             conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
             add_event(conn, "source", f"已删除资料：{row['title']}", "")
-            response = {"status": "deleted"}
-        json_response(self, response)
+        try:
+            Path(row["file_path"]).unlink(missing_ok=True)
+        except OSError:
+            logging.getLogger(__name__).warning("Could not remove the original file for source %s", source_id, exc_info=True)
+        json_response(self, {"status": "deleted"})
 
     def create_note(self, payload: dict[str, Any]) -> None:
         body = str(payload.get("body") or "").strip()
@@ -2305,35 +2309,39 @@ class Handler(BaseHTTPRequestHandler):
         question = str(payload.get("question") or "").strip()
         if not question:
             return json_response(self, {"detail": "问题不能为空"}, 400)
-        created = now_iso()
         conversation_id = str(payload.get("conversation_id") or str(uuid.uuid4()))
         with connect() as conn:
-            conv = conn.execute("SELECT id FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
-            if not conv:
-                conn.execute("INSERT INTO conversations(id, title, created_at, updated_at) VALUES (?, ?, ?, ?)", (conversation_id, safe_title(question), created, created))
             contexts = search_chunks(conn, question, 8)
             tier, gate_reason = retrieval.confidence(conn, contexts, question)
             if tier == "abstain":
                 contexts = []
             settings = get_secret_settings(conn)
-            if settings["api_key"] and contexts:
-                answer = call_llm(settings, question, contexts)
-            else:
-                answer = local_answer(question, contexts)
-            if tier == "low" and contexts:
-                answer = "⚠️ 低置信:资料库中仅找到部分相关内容,请核对原文后再采信。\n\n" + answer
-            citations = [
-                {
-                    "source_id": item["source_id"],
-                    "chunk_id": item["chunk_id"],
-                    "title": item["title"],
-                    "page_start": item.get("page_start", 0),
-                    "page_end": item.get("page_end", 0),
-                    "location": cite_location(item),
-                    "snippet": re.sub(r"<.*?>", "", item["snippet"]),
-                }
-                for item in contexts[:6]
-            ]
+
+        if settings["api_key"] and contexts:
+            answer = call_llm(settings, question, contexts)
+        else:
+            answer = local_answer(question, contexts)
+        if tier == "low" and contexts:
+            answer = "⚠️ 低置信:资料库中仅找到部分相关内容,请核对原文后再采信。\n\n" + answer
+        citations = [
+            {
+                "source_id": item["source_id"],
+                "chunk_id": item["chunk_id"],
+                "title": item["title"],
+                "page_start": item.get("page_start", 0),
+                "page_end": item.get("page_end", 0),
+                "location": cite_location(item),
+                "snippet": re.sub(r"<.*?>", "", item["snippet"]),
+            }
+            for item in contexts[:6]
+        ]
+        with connect() as conn:
+            created = now_iso()
+            conn.execute(
+                "INSERT INTO conversations(id, title, created_at, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(id) DO NOTHING",
+                (conversation_id, safe_title(question), created, created),
+            )
             conn.execute("INSERT INTO messages(id, conversation_id, role, content, citations_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", (str(uuid.uuid4()), conversation_id, "user", question, "[]", created))
             conn.execute("INSERT INTO messages(id, conversation_id, role, content, citations_json, created_at) VALUES (?, ?, ?, ?, ?, ?)", (str(uuid.uuid4()), conversation_id, "assistant", answer, json.dumps(citations, ensure_ascii=False), now_iso()))
             conn.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now_iso(), conversation_id))

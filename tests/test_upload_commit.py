@@ -61,6 +61,79 @@ assert second["duplicate"] is True
 assert first["source"]["id"] == second["source"]["id"]
 '''
 
+FAILURE_CHECK = r'''
+import io
+from unittest.mock import patch
+import server
+
+server.ensure_db()
+handler = server.Handler.__new__(server.Handler)
+handler.headers = {"content-type": "multipart/form-data; boundary=probe"}
+body = (b'--probe\r\nContent-Disposition: form-data; name="file"; filename="keep.md"'
+        b'\r\nContent-Type: text/markdown\r\n\r\n# Keep this file\r\n--probe--\r\n')
+handler.headers["content-length"] = str(len(body))
+handler.rfile = io.BytesIO(body)
+
+with patch.object(server, "json_response", side_effect=BrokenPipeError):
+    try:
+        handler.upload_source()
+    except BrokenPipeError:
+        pass
+
+with server.connect() as conn:
+    source = conn.execute("SELECT id, file_path FROM sources").fetchone()
+    assert source is not None
+    server.link_project_item(conn, "inbox", "source", source["id"])
+path = server.Path(source["file_path"])
+assert path.read_bytes() == b"# Keep this file"
+
+with patch.object(server, "add_event", side_effect=RuntimeError("database failure")):
+    try:
+        handler.delete_source(source["id"])
+    except RuntimeError:
+        pass
+
+with server.connect() as conn:
+    assert conn.execute("SELECT id FROM sources").fetchone()["id"] == source["id"]
+assert path.is_file(), "a failed deletion removed the original file"
+
+with patch.object(server, "json_response"):
+    handler.delete_source(source["id"])
+assert not path.exists()
+with server.connect() as conn:
+    assert conn.execute("SELECT 1 FROM collection_items WHERE item_type='source'").fetchone() is None
+'''
+
+CHAT_CHECK = r'''
+import sqlite3
+from unittest.mock import patch
+import server
+
+server.ensure_db()
+handler = server.Handler.__new__(server.Handler)
+contexts = [{"source_id": "source", "chunk_id": 1, "title": "Evidence", "snippet": "text"}]
+
+def slow_model(*args):
+    # Simulate a concurrent writer before the model returns.
+    with sqlite3.connect(server.DB_PATH, timeout=0.05) as writer:
+        writer.execute("INSERT INTO settings(key, value) VALUES ('concurrent-write', 'ok')")
+    return "Answer"
+
+with (
+    patch.object(server, "search_chunks", return_value=contexts),
+    patch.object(server.retrieval, "confidence", return_value=("confident", "exact")),
+    patch.object(server, "get_secret_settings", return_value={"api_key": "test-key"}),
+    patch.object(server, "call_llm", side_effect=slow_model),
+    patch.object(server, "json_response") as response,
+):
+    handler.chat({"conversation_id": "new", "question": "Question?"})
+    assert response.call_args.args[1]["answer"] == "Answer"
+
+with server.connect() as conn:
+    assert conn.execute("SELECT count(*) FROM messages WHERE conversation_id='new'").fetchone()[0] == 2
+    assert conn.execute("SELECT value FROM settings WHERE key='concurrent-write'").fetchone()[0] == "ok"
+'''
+
 
 # Exercise the same response/commit boundary for the other CI failures.
 CHECK += r'''
@@ -85,11 +158,20 @@ with patch.object(server, "connect", tracked_connect), patch.object(server, "jso
 
 
 class UploadCommitTests(unittest.TestCase):
-    def test_upload_note_and_delete_respond_only_after_commit(self):
+    def run_isolated_check(self, script):
         with tempfile.TemporaryDirectory() as data_dir:
             result = subprocess.run(
-                [sys.executable, "-c", CHECK], cwd=ROOT,
+                [sys.executable, "-c", script], cwd=ROOT,
                 env={**os.environ, "PERSONAL_AI_OS_DATA_DIR": data_dir},
                 capture_output=True, text=True, timeout=30,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_upload_note_and_delete_respond_only_after_commit(self):
+        self.run_isolated_check(CHECK)
+
+    def test_upload_and_delete_preserve_files_across_failures(self):
+        self.run_isolated_check(FAILURE_CHECK)
+
+    def test_model_call_does_not_block_concurrent_writes(self):
+        self.run_isolated_check(CHAT_CHECK)
