@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import re
 import sqlite3
@@ -198,11 +199,60 @@ def _source_pairs(conn: sqlite3.Connection, source: sqlite3.Row, topic_slug: str
 
 # ---------------------------------------------------------------- compile plan
 
-def _plan_for_source(conn: sqlite3.Connection, source: sqlite3.Row, amap: dict[str, str]) -> tuple[dict[str, dict], dict[str, list]]:
+def _topic_slug(conn: sqlite3.Connection, source: sqlite3.Row, reserved: dict[str, str] | None = None) -> str:
+    """为主题页分配稳定 slug:常规标题直接用 slugify;仅当不同标题因标点折叠发生碰撞时追加短指纹消歧。"""
+    title_raw = str(source["title"] or "").strip()
+    title_key = title_raw.lower()
+    if reserved is not None:
+        for existing_slug, owner in reserved.items():
+            if owner == title_key:
+                return existing_slug
+    same_title = conn.execute(
+        "SELECT slug FROM wiki_pages WHERE kind = 'topic' AND lower(title) = ? ORDER BY created_at LIMIT 1",
+        (title_key,),
+    ).fetchone()
+    if same_title and (reserved is None or reserved.get(same_title["slug"], title_key) == title_key):
+        slug = same_title["slug"]
+        if reserved is not None:
+            reserved[slug] = title_key
+        return slug
+
+    base = slugify(title_raw)
+    conflict = False
+    if reserved is not None and base in reserved and reserved[base] != title_key:
+        conflict = True
+    if not conflict:
+        row = conn.execute("SELECT title FROM wiki_pages WHERE slug = ?", (base,)).fetchone()
+        if row is not None and str(row["title"] or "").strip().lower() != title_key:
+            conflict = True
+    if not conflict:
+        pending = conn.execute(
+            "SELECT proposed_title FROM wiki_pending_ops WHERE slug = ? AND status = 'pending' LIMIT 1",
+            (base,),
+        ).fetchone()
+        if pending is not None and str(pending["proposed_title"] or "").strip().lower() != title_key:
+            conflict = True
+
+    if conflict:
+        suffix = hashlib.blake2b(title_key.encode("utf-8"), digest_size=2).hexdigest()
+        slug = f"{base[:72]}-{suffix}"
+    else:
+        slug = base
+    if reserved is not None:
+        reserved[slug] = title_key
+    return slug
+
+
+def _plan_for_source(
+    conn: sqlite3.Connection,
+    source: sqlite3.Row,
+    amap: dict[str, str],
+    reserved_topics: dict[str, str] | None = None,
+) -> tuple[dict[str, dict], dict[str, list]]:
     """单份资料的编译计划。返回 (entries{slug:entry}, evidence_pairs{slug:pairs})。"""
     entries: dict[str, dict] = {}
     pairs_by_slug: dict[str, list] = {}
-    slug = slugify(source["title"])
+    slug = _topic_slug(conn, source, reserved_topics)
     entities = extract_entities(conn, source["id"])
     entries[slug] = {
         "slug": slug, "title": source["title"], "kind": "topic",
@@ -257,8 +307,9 @@ def rebuild_all(conn: sqlite3.Connection, dry_run: bool = False, force: bool = F
     amap = _alias_map(conn)
     entries: dict[str, dict] = {}
     pairs_by: dict[str, list] = {}
+    reserved_topics: dict[str, str] = {}
     for source in conn.execute("SELECT * FROM sources WHERE superseded = 0 ORDER BY created_at").fetchall():
-        src_entries, src_pairs = _plan_for_source(conn, source, amap)
+        src_entries, src_pairs = _plan_for_source(conn, source, amap, reserved_topics)
         for slug, entry in src_entries.items():
             if slug in entries:
                 if entries[slug]["kind"] == "entity":
@@ -456,8 +507,8 @@ def merge_pages(conn: sqlite3.Connection, from_slug: str, into_slug: str) -> dic
     )
     conn.execute(
         "INSERT OR IGNORE INTO wiki_evidence(page_id, chunk_id, source_id, quote, created_at) "
-        f"SELECT '{dst['id']}', chunk_id, source_id, quote, created_at FROM wiki_evidence WHERE page_id = ?",
-        (src["id"],),
+        "SELECT ?, chunk_id, source_id, quote, created_at FROM wiki_evidence WHERE page_id = ?",
+        (dst["id"], src["id"]),
     )
     conn.execute("DELETE FROM wiki_evidence WHERE page_id = ?", (src["id"],))
     stub = f"# {src['title']}\n\n已合并到 [[{into_slug}]]。本页保留作为重定向,证据已并入目标页。\n"
@@ -501,11 +552,30 @@ def _write_index(conn: sqlite3.Connection) -> None:
     (_DIR / "index.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _page_filename(slug: str, used: set[str]) -> str:
+    stem = slugify(slug)
+    if stem in {"index", "log"}:
+        stem = f"page-{stem}"
+    candidate = f"{stem}.md"
+    if candidate in used:
+        suffix = hashlib.blake2b(slug.encode("utf-8"), digest_size=2).hexdigest()
+        candidate = f"{stem[:72]}-{suffix}.md"
+    used.add(candidate)
+    return candidate
+
+
 def _write_files(conn: sqlite3.Connection) -> None:
     if _DIR is None:
         return
-    for row in conn.execute("SELECT slug, body FROM wiki_pages").fetchall():
-        (_DIR / f"{slugify(row['slug'])}.md").write_text(row["body"], encoding="utf-8")
+    keep: set[str] = {"index.md", "log.md"}
+    used_pages: set[str] = set()
+    for row in conn.execute("SELECT slug, body FROM wiki_pages ORDER BY created_at, slug").fetchall():
+        fname = _page_filename(row["slug"], used_pages)
+        keep.add(fname)
+        (_DIR / fname).write_text(row["body"], encoding="utf-8")
+    for md_file in _DIR.glob("*.md"):
+        if md_file.name not in keep:
+            md_file.unlink(missing_ok=True)
     _write_index(conn)
 
 

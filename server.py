@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import importlib.util
 import json
@@ -34,9 +36,18 @@ PUBLIC_DIR = ROOT / "public"
 DATA_DIR = Path(os.environ.get("PERSONAL_AI_OS_DATA_DIR", str(ROOT / "data"))).expanduser()
 UPLOAD_DIR = DATA_DIR / "uploads"
 DB_PATH = DATA_DIR / "personal_ai_os.sqlite3"
+MAX_JSON_BYTES = int(os.environ.get("PERSONAL_AI_OS_MAX_JSON_BYTES", str(4 * 1024 * 1024)))
+MAX_UPLOAD_BYTES = int(os.environ.get("PERSONAL_AI_OS_MAX_UPLOAD_BYTES", str(64 * 1024 * 1024)))
 
 DATA_DIR.mkdir(exist_ok=True)
 UPLOAD_DIR.mkdir(exist_ok=True)
+
+
+class RequestPayloadError(ValueError):
+    def __init__(self, detail: str, status: int = HTTPStatus.BAD_REQUEST) -> None:
+        super().__init__(detail)
+        self.detail = detail
+        self.status = status
 
 
 def now_iso() -> str:
@@ -1443,11 +1454,43 @@ def local_answer(question: str, contexts: list[dict[str, Any]]) -> str:
     return "我先基于本地检索结果给出可追溯摘要。当前没有配置模型 API key，所以没有进行生成式推理。\n\n" + "\n".join(bullets)
 
 
+def load_approved_memories(conn: sqlite3.Connection, project_id: str = "", limit: int = 12) -> str:
+    if project_id:
+        rows = conn.execute(
+            """
+            SELECT memories.title, memories.body, memories.memory_type
+            FROM memories
+            JOIN collection_items ci ON ci.item_id = memories.id AND ci.item_type = 'memory'
+            WHERE ci.collection_id = ? AND memories.status = 'approved'
+            ORDER BY memories.updated_at DESC
+            LIMIT ?
+            """,
+            (project_id, limit),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT title, body, memory_type
+            FROM memories
+            WHERE status = 'approved'
+            ORDER BY updated_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    lines = []
+    for row in rows:
+        body = re.sub(r"\s+", " ", str(row["body"] or "")).strip()[:300]
+        if body:
+            lines.append(f"- [{row['memory_type']}] {body}")
+    return "\n".join(lines)
+
+
 def call_llm(settings: dict[str, str], question: str, contexts: list[dict[str, Any]], history: list[dict[str, str]] | None = None) -> str:
     if not settings["api_key"]:
         return local_answer(question, contexts)
     evidence = "\n\n".join(
-        f"[{idx + 1}] {item['title']} / {cite_location(item)} / chunk {item['chunk_index']}\n{item['content'][:1200]}"
+        f"[{idx + 1}] {item['title']} / {cite_location(item)} / chunk {item.get('chunk_index', 0)}\n{item.get('content', item.get('snippet', ''))[:1200]}"
         for idx, item in enumerate(contexts[:6])
     )
     prompt = (
@@ -1455,10 +1498,18 @@ def call_llm(settings: dict[str, str], question: str, contexts: list[dict[str, A
         "If sources are insufficient, say so. Include bracket citations like [1].\n\n"
         f"Question: {question}\n\nSources:\n{evidence or 'No local sources found.'}"
     )
+    system_content = "You produce concise, cited answers for a local-first personal AI workspace."
+    approved_memories = str(settings.get("approved_memories") or "").strip()
+    if approved_memories:
+        system_content += (
+            "\n\nApproved workspace memories and user preferences "
+            "(follow these constraints/preferences; factual claims must still cite Sources):\n"
+            + approved_memories
+        )
     payload = {
         "model": settings["model"],
         "messages": [
-            {"role": "system", "content": "You produce concise, cited answers for a local-first personal AI workspace."},
+            {"role": "system", "content": system_content},
             *(history or []),
             {"role": "user", "content": prompt},
         ],
@@ -1499,10 +1550,77 @@ def internal_error(handler: BaseHTTPRequestHandler, exc: Exception) -> None:
 
 
 def read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
-    length = int(handler.headers.get("Content-Length", "0"))
-    if not length:
+    raw_len = handler.headers.get("Content-Length", "0")
+    try:
+        length = int(raw_len)
+    except ValueError as exc:
+        raise RequestPayloadError("Content-Length 头无效", HTTPStatus.BAD_REQUEST) from exc
+    if length < 0:
+        raise RequestPayloadError("Content-Length 不能为负数", HTTPStatus.BAD_REQUEST)
+    if length == 0:
         return {}
-    return json.loads(handler.rfile.read(length).decode("utf-8"))
+    if length > MAX_JSON_BYTES:
+        raise RequestPayloadError(
+            f"请求 JSON 体积超过上限（最大 {MAX_JSON_BYTES // (1024 * 1024)} MB）",
+            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+        )
+    try:
+        data = json.loads(handler.rfile.read(length).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RequestPayloadError("请求 JSON 格式无效", HTTPStatus.BAD_REQUEST) from exc
+    if not isinstance(data, dict):
+        raise RequestPayloadError("请求体必须是 JSON 对象", HTTPStatus.BAD_REQUEST)
+    return data
+
+
+def _allowed_local_hosts() -> set[str]:
+    hosts = {"127.0.0.1", "localhost", "::1"}
+    configured = os.environ.get("HOST", "").strip().strip("[]").lower()
+    if configured and configured not in {"0.0.0.0", "::"}:
+        hosts.add(configured)
+    return hosts
+
+
+def verify_local_request(handler: BaseHTTPRequestHandler, *, is_api_or_write: bool) -> tuple[int, str] | None:
+    """防止外部网页通过跨站请求(CSRF)或 DNS Rebinding 读写本机无鉴权工作台。"""
+    headers = getattr(handler, "headers", None)
+    if headers is None:
+        return None
+    allowed_hosts = _allowed_local_hosts()
+    host_port: int | None = None
+    raw_host = str(headers.get("Host") or "").strip()
+    if raw_host:
+        try:
+            parsed_host = urllib.parse.urlsplit(f"//{raw_host}")
+            host_name = (parsed_host.hostname or "").lower()
+            host_port = parsed_host.port
+        except ValueError:
+            return HTTPStatus.FORBIDDEN, "非法的 Host 请求头"
+        if host_name not in allowed_hosts:
+            return HTTPStatus.FORBIDDEN, "拒绝非本机 Host 访问（防 DNS Rebinding）"
+
+    if not is_api_or_write:
+        return None
+
+    sec_site = str(headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if sec_site == "cross-site":
+        return HTTPStatus.FORBIDDEN, "已拦截跨站请求"
+
+    origin = str(headers.get("Origin") or "").strip()
+    if origin:
+        if origin.lower() == "null":
+            return HTTPStatus.FORBIDDEN, "已拦截未知来源请求"
+        parsed_origin = urllib.parse.urlparse(origin)
+        origin_host = (parsed_origin.hostname or "").lower()
+        try:
+            origin_port = parsed_origin.port
+        except ValueError:
+            return HTTPStatus.FORBIDDEN, "非法的 Origin 请求头"
+        if parsed_origin.scheme not in {"http", "https"} or origin_host not in allowed_hosts:
+            return HTTPStatus.FORBIDDEN, "已拦截外部网页跨源请求"
+        if host_port is not None and origin_port != host_port:
+            return HTTPStatus.FORBIDDEN, "已拦截跨端口请求"
+    return None
 
 
 def route_parts(path: str) -> tuple[str, dict[str, list[str]]]:
@@ -1519,6 +1637,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         try:
             path, query = route_parts(self.path)
+            blocked = verify_local_request(self, is_api_or_write=path.startswith("/api/"))
+            if blocked is not None:
+                return json_response(self, {"detail": blocked[1]}, blocked[0])
             if path == "/api/health":
                 return json_response(self, {"status": "ok", "time": now_iso()})
             if path == "/api/dashboard":
@@ -1561,7 +1682,10 @@ class Handler(BaseHTTPRequestHandler):
                 with connect() as conn:
                     return json_response(self, {"query": q, "results": search_chunks(conn, q, min(max(limit, 1), 30), query.get("project_id", [""])[0])})
             if path.startswith("/api/knowledge/"):
-                kind, item_id = path.split("/")[-2:]
+                segments = [seg for seg in path.split("/") if seg]
+                if len(segments) != 4:
+                    return json_response(self, {"detail": "来源路径无效"}, 400)
+                kind, item_id = segments[2], urllib.parse.unquote(segments[3])
                 table = {"note": "notes", "memory": "memories", "task": "tasks"}.get(kind)
                 if not table:
                     return json_response(self, {"detail": "来源类型无效"}, 400)
@@ -1635,6 +1759,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         try:
+            blocked = verify_local_request(self, is_api_or_write=True)
+            if blocked is not None:
+                return json_response(self, {"detail": blocked[1]}, blocked[0])
             path, _query = route_parts(self.path)
             if path == "/api/settings":
                 return self.save_settings(read_json(self))
@@ -1646,8 +1773,11 @@ class Handler(BaseHTTPRequestHandler):
                 playbook_id = path.split("/")[-2]
                 return self.apply_playbook(playbook_id)
             if path.startswith("/api/projects/") and path.endswith("/handoff"):
-                with connect() as conn:
-                    payload = handoff.export_task(conn, path.split("/")[-2])
+                try:
+                    with connect() as conn:
+                        payload = handoff.export_task(conn, path.split("/")[-2])
+                except LookupError as exc:
+                    return json_response(self, {"detail": str(exc)}, HTTPStatus.NOT_FOUND)
                 return json_response(self, payload)
             if path.startswith("/api/projects/") and path.endswith("/receipts"):
                 project_id = path.split("/")[-2]
@@ -1660,19 +1790,22 @@ class Handler(BaseHTTPRequestHandler):
                 return json_response(self,result)
             if path.startswith("/api/receipts/") and path.endswith(("/approve","/discard")):
                 receipt_id = path.split("/")[-2]
-                with connect() as conn:
-                    row = conn.execute("SELECT * FROM handoff_returns WHERE id=?",(receipt_id,)).fetchone()
-                    if not row or row['status'] != 'pending':
-                        return json_response(self,{"detail":"没有找到待审回执"},409)
-                    approve = path.endswith("/approve")
-                    if approve:
-                        body = handoff.receipt_markdown(json.loads(row['payload']))
-                        note_id = str(uuid.uuid4())
-                        created = now_iso()
-                        conn.execute("INSERT INTO notes(id,title,body,title_source,created_at,updated_at) VALUES (?,?,?,'explicit',?,?)",(note_id,'AgentHub 执行回执',body,created,created))
-                        link_project_item(conn,row['project_id'],'note',note_id)
-                    conn.execute("UPDATE handoff_returns SET status=? WHERE id=?",('approved' if approve else 'discarded',receipt_id))
-                    add_event(conn,'handoff','执行回执已批准' if approve else '执行回执已丢弃','',row['project_id'])
+                try:
+                    with connect() as conn:
+                        row = conn.execute("SELECT * FROM handoff_returns WHERE id=?",(receipt_id,)).fetchone()
+                        if not row or row['status'] != 'pending':
+                            return json_response(self,{"detail":"没有找到待审回执"},409)
+                        approve = path.endswith("/approve")
+                        if approve:
+                            body = handoff.receipt_markdown(json.loads(row['payload']))
+                            note_id = str(uuid.uuid4())
+                            created = now_iso()
+                            conn.execute("INSERT INTO notes(id,title,body,title_source,created_at,updated_at) VALUES (?,?,?,'explicit',?,?)",(note_id,'AgentHub 执行回执',body,created,created))
+                            link_project_item(conn,row['project_id'],'note',note_id)
+                        conn.execute("UPDATE handoff_returns SET status=? WHERE id=?",('approved' if approve else 'discarded',receipt_id))
+                        add_event(conn,'handoff','执行回执已批准' if approve else '执行回执已丢弃','',row['project_id'])
+                except ValueError as exc:
+                    return json_response(self, {"detail": str(exc)}, 400)
                 return json_response(self,{'status':'approved' if approve else 'discarded'})
             if path == "/api/sources/upload":
                 return self.upload_source()
@@ -1718,15 +1851,22 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/wiki/pages/") and path.endswith("/rollback"):
                 return self.wiki_rollback(urllib.parse.unquote(path.split("/")[-2]), read_json(self))
             return json_response(self, {"detail": "没有找到对应接口或页面"}, HTTPStatus.NOT_FOUND)
+        except RequestPayloadError as exc:
+            return json_response(self, {"detail": exc.detail}, exc.status)
         except Exception as exc:
             return internal_error(self, exc)
 
     def do_DELETE(self) -> None:
         try:
+            blocked = verify_local_request(self, is_api_or_write=True)
+            if blocked is not None:
+                return json_response(self, {"detail": blocked[1]}, blocked[0])
             path, _query = route_parts(self.path)
             if path.startswith("/api/sources/"):
                 return self.delete_source(path.rsplit("/", 1)[-1])
             return json_response(self, {"detail": "没有找到对应接口或页面"}, HTTPStatus.NOT_FOUND)
+        except RequestPayloadError as exc:
+            return json_response(self, {"detail": exc.detail}, exc.status)
         except Exception as exc:
             return internal_error(self, exc)
 
@@ -1968,7 +2108,7 @@ class Handler(BaseHTTPRequestHandler):
     def parse_multipart(self) -> dict:
         """Parse multipart/form-data into {field: value}, files as dicts
         with filename/type/content. Replacement for the removed cgi module
-        (Python 3.13+)."""
+        (Python 3.13+). Enforces MAX_UPLOAD_BYTES and scans boundaries by offset."""
         content_type = self.headers.get("content-type", "")
         form: dict = {}
         if not content_type.startswith("multipart/form-data"):
@@ -1976,20 +2116,38 @@ class Handler(BaseHTTPRequestHandler):
         boundary_match = re.search(r'boundary=("?)([^";]+)\1', content_type)
         if not boundary_match:
             return form
-        length = int(self.headers.get("content-length") or 0)
+        try:
+            length = int(self.headers.get("content-length") or 0)
+        except ValueError as exc:
+            raise RequestPayloadError("Content-Length 头无效", HTTPStatus.BAD_REQUEST) from exc
+        if length < 0:
+            raise RequestPayloadError("Content-Length 不能为负数", HTTPStatus.BAD_REQUEST)
+        if length > MAX_UPLOAD_BYTES:
+            raise RequestPayloadError(
+                f"上传文件过大（上限 {MAX_UPLOAD_BYTES // (1024 * 1024)} MB）",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
         body = self.rfile.read(length) if length else b""
         delimiter = b"--" + boundary_match.group(2).encode("utf-8")
-        for raw_part in body.split(delimiter)[1:]:
-            if raw_part.startswith(b"--"):
-                continue  # closing delimiter
-            part = raw_part
-            if part.startswith(b"\r\n"):
-                part = part[2:]
-            if part.endswith(b"\r\n"):
-                part = part[:-2]
-            header_blob, separator, value = part.partition(b"\r\n\r\n")
-            if not separator:
+        dlen = len(delimiter)
+        pos = body.find(delimiter)
+        if pos < 0:
+            return form
+        pos += dlen
+        while pos < len(body):
+            if body[pos:pos + 2] == b"--":
+                break  # closing delimiter
+            next_pos = body.find(delimiter, pos)
+            if next_pos < 0:
+                break
+            part_start = pos + 2 if body[pos:pos + 2] == b"\r\n" else pos
+            part_end = next_pos - 2 if body[next_pos - 2:next_pos] == b"\r\n" else next_pos
+            pos = next_pos + dlen
+            header_end = body.find(b"\r\n\r\n", part_start, part_end)
+            if header_end < 0:
                 continue
+            header_blob = body[part_start:header_end]
+            value = body[header_end + 4:part_end]
             headers = {}
             for line in header_blob.decode("utf-8", "replace").split("\r\n"):
                 name, _, header_value = line.partition(":")
@@ -2110,12 +2268,18 @@ class Handler(BaseHTTPRequestHandler):
             row = conn.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone()
             if not row:
                 return json_response(self, {"detail": "没有找到这份资料"}, HTTPStatus.NOT_FOUND)
+            affected_projects = [
+                r["project_id"]
+                for r in conn.execute("SELECT project_id FROM source_heads WHERE source_id = ?", (source_id,)).fetchall()
+            ]
             conn.execute(
                 "DELETE FROM chunks_bigram WHERE chunk_id IN (SELECT id FROM chunks WHERE source_id = ?)",
                 (source_id,),
             )
             conn.execute("DELETE FROM collection_items WHERE item_type = 'source' AND item_id = ?", (source_id,))
             conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+            if affected_projects:
+                knowledge.restore_heads_after_delete(conn, affected_projects, row["original_name"])
             add_event(conn, "source", f"已删除资料：{row['title']}", "")
         try:
             Path(row["file_path"]).unlink(missing_ok=True)
@@ -2374,10 +2538,13 @@ class Handler(BaseHTTPRequestHandler):
                 previous = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
                 retrieval_query = previous[:300] + " " + question
             contexts = search_chunks(conn, retrieval_query, 8, project_id)
-            tier, gate_reason = retrieval.confidence(conn, contexts, retrieval_query)
+            tier, gate_reason = retrieval.confidence(conn, contexts, retrieval_query, project_id=project_id)
             if tier == "abstain":
                 contexts = []
             settings = get_secret_settings(conn)
+            approved_memories = load_approved_memories(conn, project_id)
+            if approved_memories:
+                settings = {**settings, "approved_memories": approved_memories}
 
         # Network waits must never hold a write transaction.
         answer = call_llm(settings, question, contexts, history) if settings["api_key"] and contexts else local_answer(question, contexts)

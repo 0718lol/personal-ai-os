@@ -80,8 +80,9 @@ def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             if not query:
                 raise ValueError("query 不能为空")
             limit = max(1, min(int(args.get("limit", 8) or 8), 20))
-            results = knowledge.search(conn, query, limit=limit, project_id=str(args.get("project_id") or ""))
-            level, reason = retrieval.confidence(conn, results, query)
+            project_id = str(args.get("project_id") or "")
+            results = knowledge.search(conn, query, limit=limit, project_id=project_id)
+            level, reason = retrieval.confidence(conn, results, query, project_id=project_id)
             return _text_result({"confidence": level, "reason": reason, "results": results})
         if name == "wiki_read_page":
             slug = str(args.get("slug", "")).strip()

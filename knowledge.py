@@ -1,4 +1,6 @@
 """Project-scoped evidence from files, notes, tasks and approved memories."""
+from __future__ import annotations
+
 import sqlite3
 
 import retrieval
@@ -8,10 +10,12 @@ def search(conn: sqlite3.Connection, query: str, limit: int = 8, project_id: str
     results = retrieval.search_chunks(conn, query, limit, project_id=project_id)
     for item in results:
         item.update(item_type='source', item_id=item['source_id'])
-    if not query.strip():
+    q = (query or '').strip()
+    if not q:
         return results
-    terms = retrieval.latin_tokens(query)
-    grams = set(retrieval._informative_bigrams(query))
+    terms = retrieval.latin_tokens(q)
+    grams = set(retrieval._informative_bigrams(q))
+    char_weights: dict[str, float] | None = None
     extra = []
     for kind, table, body, condition in (
         ('note', 'notes', 'body', '1=1'),
@@ -28,9 +32,11 @@ def search(conn: sqlite3.Connection, query: str, limit: int = 8, project_id: str
             content = row['title'] + '\n' + text if body != 'title' else text
             hits = [t for t in terms if t in content.lower()]
             matched = sum(g in content for g in grams)
-            if not hits and not matched and query not in content:
+            if not hits and not matched and q not in content:
                 continue
-            coverage = retrieval._coverage(conn, query, content)
+            if char_weights is None:
+                char_weights = retrieval._char_weights(conn, q, project_id=project_id)
+            coverage = retrieval._coverage(conn, q, content, weights=char_weights, project_id=project_id)
             score = (len(hits) + matched) / max(1, len(terms) + len(grams))
             extra.append({
                 'item_type': kind, 'item_id': row['id'], 'source_id': '',
@@ -66,3 +72,32 @@ def select_source(conn: sqlite3.Connection, project_id: str, source_id: str, ori
             'AND NOT EXISTS (SELECT 1 FROM source_heads WHERE source_id=?)',
             (source_id, old['source_id'], old['source_id']),
         )
+
+
+def restore_heads_after_delete(conn: sqlite3.Connection, affected_projects: list[str], original_name: str) -> None:
+    """If a deleted source was a project's head, fall back to the newest remaining version in that project."""
+    for project_id in affected_projects:
+        if project_id:
+            fallback = conn.execute(
+                """
+                SELECT s.id FROM sources s
+                JOIN collection_items ci ON ci.item_id = s.id AND ci.item_type = 'source'
+                WHERE ci.collection_id = ? AND s.original_name = ?
+                ORDER BY s.created_at DESC LIMIT 1
+                """,
+                (project_id, original_name),
+            ).fetchone()
+        else:
+            fallback = conn.execute(
+                """
+                SELECT s.id FROM sources s
+                WHERE s.original_name = ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM collection_items ci WHERE ci.item_id = s.id AND ci.item_type = 'source'
+                  )
+                ORDER BY s.created_at DESC LIMIT 1
+                """,
+                (original_name,),
+            ).fetchone()
+        if fallback:
+            select_source(conn, project_id, fallback['id'], original_name)

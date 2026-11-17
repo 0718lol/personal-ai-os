@@ -94,12 +94,15 @@ def embed(text: str) -> list[float]:
     return [v / norm for v in vec]
 
 
+_VEC_STRUCT = struct.Struct(f"<{EMBED_DIM}f")
+
+
 def pack_vector(vec: list[float]) -> bytes:
-    return struct.pack(f"<{EMBED_DIM}f", *vec)
+    return _VEC_STRUCT.pack(*vec)
 
 
 def unpack_vector(blob: bytes) -> list[float]:
-    return list(struct.unpack(f"<{EMBED_DIM}f", blob))
+    return list(_VEC_STRUCT.unpack(blob))
 
 
 def cosine(a: list[float], b: list[float]) -> float:
@@ -211,40 +214,73 @@ def _informative_chars(text: str) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _chunk_total(conn: sqlite3.Connection) -> int:
+def _scope_sql(project_id: str, alias: str = "sources") -> tuple[str, tuple[Any, ...]]:
+    if not project_id:
+        return "", ()
+    return f" AND {alias}.id IN (SELECT source_id FROM source_heads WHERE project_id = ?)", (project_id,)
+
+
+def _chunk_total(conn: sqlite3.Connection, project_id: str = "") -> int:
+    scope, scope_params = _scope_sql(project_id, "sources")
     row = conn.execute(
-        "SELECT COUNT(*) FROM chunks JOIN sources ON sources.id = chunks.source_id "
-        "WHERE sources.superseded = 0"
+        f"SELECT COUNT(*) FROM chunks JOIN sources ON sources.id = chunks.source_id "
+        f"WHERE sources.superseded = 0{scope}",
+        scope_params,
     ).fetchone()
     return max(row[0], 1)
 
 
-def _char_df(conn: sqlite3.Connection, ch: str) -> int:
+def _char_df(conn: sqlite3.Connection, ch: str, project_id: str = "") -> int:
+    scope, scope_params = _scope_sql(project_id, "s")
     row = conn.execute(
-        "SELECT COUNT(*) FROM chunks c JOIN sources s ON s.id = c.source_id "
-        "WHERE s.superseded = 0 AND c.content LIKE ?",
-        (f"%{ch}%",),
+        f"SELECT COUNT(*) FROM chunks c JOIN sources s ON s.id = c.source_id "
+        f"WHERE s.superseded = 0{scope} AND INSTR(c.content, ?) > 0",
+        (*scope_params, ch),
     ).fetchone()
     return row[0]
 
 
-def _coverage(conn: sqlite3.Connection, query: str, contents: str | list[str]) -> float | None:
+def _char_weights(conn: sqlite3.Connection, query: str, project_id: str = "") -> dict[str, float]:
+    """单次扫描计算问题中全部实义字的 IDF 权重,避免 O(N * M) 重复 LIKE 全表扫描。"""
+    chars = _informative_chars(query)
+    if not chars:
+        return {}
+    scope, scope_params = _scope_sql(project_id, "s")
+    exprs = ", ".join("COALESCE(SUM(INSTR(c.content, ?) > 0), 0)" for _ in chars)
+    row = conn.execute(
+        f"SELECT COUNT(*), {exprs} FROM chunks c JOIN sources s ON s.id = c.source_id "
+        f"WHERE s.superseded = 0{scope}",
+        (*chars, *scope_params),
+    ).fetchone()
+    n = max(row[0] if row else 0, 1)
+    return {
+        ch: math.log((n + 1) / ((row[idx + 1] if row else 0) + 0.5))
+        for idx, ch in enumerate(chars)
+    }
+
+
+def _coverage(
+    conn: sqlite3.Connection,
+    query: str,
+    contents: str | list[str],
+    weights: dict[str, float] | None = None,
+    project_id: str = "",
+) -> float | None:
     """信息字 IDF 加权覆盖率:问题中的实义字有多少(按稀有度加权)落在证据里。
 
     contents 可以是单个 chunk 或 top3 证据集(联合计算)。
     功能字(是什么/多少/哪)不计入;df=0 的字权重最高——问了一个库里
     完全没有的字,覆盖度会被显著压低。纯拉丁查询返回 None,交给拉丁规则。
     """
-    chars = _informative_chars(query)
-    if not chars:
+    if weights is None:
+        weights = _char_weights(conn, query, project_id=project_id)
+    if not weights:
         return None
     if isinstance(contents, str):
         contents = [contents]
     joined = "\n".join(contents)
-    n = _chunk_total(conn)
     total = matched = 0.0
-    for ch in chars:
-        weight = math.log((n + 1) / (_char_df(conn, ch) + 0.5))
+    for ch, weight in weights.items():
         total += weight
         if ch in joined:
             matched += weight
@@ -319,20 +355,24 @@ def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 8, project_
                 candidates[cid] = {"_bigram_body": r["body"]}
     legs.append(leg_b)
 
-    # 腿 C:哈希嵌入向量(余弦)
+    # 腿 C:哈希嵌入向量(稀疏非零维点积,与全维余弦数学等价)
     leg_c: dict[int, float] = {}
     qvec = embed(q)
-    for r in conn.execute(
-        f"""
-        SELECT cv.chunk_id, cv.vector FROM chunk_vectors cv
-        JOIN chunks ON chunks.id = cv.chunk_id
-        JOIN sources ON chunks.source_id = sources.id
-        WHERE sources.superseded = 0{scope}
-        """, scope_params
-    ).fetchall():
-        sim = cosine(qvec, unpack_vector(r["vector"]))
-        if sim >= VEC_FLOOR:
-            leg_c[r["chunk_id"]] = sim
+    nz = [(idx, val) for idx, val in enumerate(qvec) if val]
+    if nz:
+        unpack = _VEC_STRUCT.unpack
+        for r in conn.execute(
+            f"""
+            SELECT cv.chunk_id, cv.vector FROM chunk_vectors cv
+            JOIN chunks ON chunks.id = cv.chunk_id
+            JOIN sources ON chunks.source_id = sources.id
+            WHERE sources.superseded = 0{scope}
+            """, scope_params
+        ).fetchall():
+            vec = unpack(r["vector"])
+            sim = sum(vec[idx] * val for idx, val in nz)
+            if sim >= VEC_FLOOR:
+                leg_c[r["chunk_id"]] = sim
     legs.append(leg_c)
 
     missing = [cid for cid in dict.fromkeys(list(leg_b) + list(leg_c)) if cid not in candidates or "content" not in candidates[cid]]
@@ -363,12 +403,14 @@ def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 8, project_
             signals.setdefault(d["chunk_id"], {})["source"] = "like_fallback"
 
     results: list[dict[str, Any]] = []
-    for cid, score in sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:limit]:
+    ranked = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    char_weights = _char_weights(conn, q, project_id=project_id) if ranked else {}
+    for cid, score in ranked:
         d = candidates.get(cid)
         if not d or "content" not in d:
             continue
         body = d.get("_bigram_body") or " ".join(cjk_bigrams(d["content"]))
-        cov = _coverage(conn, q, d["content"])
+        cov = _coverage(conn, q, d["content"], weights=char_weights, project_id=project_id)
         low = d["content"].lower()
         hit_lats = [t for t in lats if t in low]
         sig = signals.get(cid, {})
@@ -400,20 +442,26 @@ def _informative_bigrams(text: str) -> list[str]:
     return list(dict.fromkeys(out))[:80]
 
 
-def _latin_df(conn: sqlite3.Connection, token: str) -> int:
+def _latin_df(conn: sqlite3.Connection, token: str, project_id: str = "") -> int:
+    scope, scope_params = _scope_sql(project_id, "s")
     like = f"%{token}%"
     row = conn.execute(
-        """
+        f"""
         SELECT COUNT(DISTINCT s.id) FROM chunks c
         JOIN sources s ON s.id = c.source_id
-        WHERE s.superseded = 0 AND (c.content LIKE ? OR c.title LIKE ?)
+        WHERE s.superseded = 0{scope} AND (c.content LIKE ? OR c.title LIKE ?)
         """,
-        (like, like),
+        (*scope_params, like, like),
     ).fetchone()
     return row[0] if row else 0
 
 
-def confidence(conn: sqlite3.Connection, results: list[dict[str, Any]], query: str) -> tuple[str, str]:
+def confidence(
+    conn: sqlite3.Connection,
+    results: list[dict[str, Any]],
+    query: str,
+    project_id: str = "",
+) -> tuple[str, str]:
     """问答路径的三档置信判定;/api/search 不经过这里。
 
     返回 ("confident" | "low" | "abstain", reason):
@@ -429,14 +477,14 @@ def confidence(conn: sqlite3.Connection, results: list[dict[str, Any]], query: s
     if sig.get("source") == "like_fallback":
         return "confident", "like_exact"
     extra_text = ' '.join(r.get('content', '') for r in results if r.get('item_type') in {'note', 'memory', 'task'}).lower()
-    if any(_latin_df(conn, t) == 0 and t not in extra_text for t in latin_tokens(query)):
+    if any(_latin_df(conn, t, project_id=project_id) == 0 and t not in extra_text for t in latin_tokens(query)):
         return "abstain", "unknown_term"
     # 覆盖度按 top3 证据集联合计算:问题的证据往往分散在多个 chunk,
     # 只看 top1 会把"答案不在第一名"的有效问题错杀(真实语料验证结论)。
     # confident 档要求单 chunk 覆盖(证据集中在一条里才足以自信作答);
     # union-3 只用于低置信档——它会被 CSV 表头这类顺带匹配垫高,不能作为自信依据。
     cov_top1 = sig.get("coverage")
-    cov3 = _coverage(conn, query, [r.get("content", "") for r in results[:3]])
+    cov3 = _coverage(conn, query, [r.get("content", "") for r in results[:3]], project_id=project_id)
     if cov_top1 is not None and cov_top1 >= CONF_THRESHOLD:
         return "confident", "cjk_coverage"
     if len(sig.get("latin_hits") or []) >= LATIN_MULTI:

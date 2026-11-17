@@ -1,4 +1,6 @@
 """Portable project briefs and reviewed execution receipts."""
+from __future__ import annotations
+
 import hashlib
 import json
 import uuid
