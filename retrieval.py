@@ -21,6 +21,8 @@ import struct
 from typing import Any
 
 EMBED_DIM = 384
+EMBED_INDEX_VERSION = "2"   # v2: 修复 issue#1 后每个 chunk 独立嵌入;旧库启动时自动重建一次
+_EMBED_VERSION_KEY = "retrieval_embed_version"
 RRF_K = 60
 CONF_THRESHOLD = 0.45       # ≥ 此覆盖率:正常回答
 LOW_THRESHOLD = 0.18        # 介于两者之间:低置信回答(带免责声明);低于则硬拒答
@@ -136,29 +138,55 @@ def index_source(conn: sqlite3.Connection, source_id: str) -> None:
         )
 
 
+def _has_settings_table(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'settings'"
+    ).fetchone()
+    return row is not None
+
+
 def backfill_indexes(conn: sqlite3.Connection) -> None:
-    """启动时把旧数据补齐到三路索引(幂等,量级小,直接全量检查)。"""
+    """启动时把旧数据补齐到三路索引(幂等,量级小,直接全量检查)。
+
+    若检测到旧版索引(缺少 embed_version 或版本号落后),自动对现有全部文档
+    触发一次重建,修复历史库中因旧版 bug 留下的重复 chunk 向量。
+    """
+    has_settings = _has_settings_table(conn)
+    stored_version = ""
+    if has_settings:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (_EMBED_VERSION_KEY,)
+        ).fetchone()
+        stored_version = row[0] if row else ""
+
+    if stored_version != EMBED_INDEX_VERSION:
+        source_rows = conn.execute("SELECT DISTINCT source_id FROM chunks").fetchall()
+        for row in source_rows:
+            index_source(conn, row["source_id"])
+        if has_settings:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+                (_EMBED_VERSION_KEY, EMBED_INDEX_VERSION),
+            )
+        return
+
     rows = conn.execute(
         """
-        SELECT c.id FROM chunks c
+        SELECT DISTINCT c.source_id FROM chunks c
         LEFT JOIN chunks_bigram b ON b.chunk_id = c.id
         LEFT JOIN chunk_vectors v ON v.chunk_id = c.id
         WHERE b.chunk_id IS NULL OR v.chunk_id IS NULL
            OR (c.content_hash IS NULL OR c.content_hash = '')
         """
     ).fetchall()
-    if not rows:
-        return
-    by_source: dict[str, list[int]] = {}
     for row in rows:
-        sid = conn.execute("SELECT source_id FROM chunks WHERE id = ?", (row["id"],)).fetchone()
-        if sid:
-            by_source.setdefault(sid["source_id"], []).append(row["id"])
-    for source_id in by_source:
-        index_source(conn, source_id)
+        index_source(conn, row["source_id"])
 
 
 # ---------------------------------------------------------------- search
+
+_SEARCHABLE_CHAR = re.compile(r"[a-z0-9\u4e00-\u9fff]", re.IGNORECASE)
+
 
 def _fts_query(query: str) -> str:
     """原文 FTS 腿的 MATCH 表达式:拉丁词 + 多字中文段(单字如"的"太泛,剔除)。
@@ -170,7 +198,10 @@ def _fts_query(query: str) -> str:
     runs = [r for r in dict.fromkeys(_CJK.findall(query)) if len(r) >= 2]
     tokens = (lats + runs)[:12]
     if not tokens:
-        return query.strip() or query
+        stripped = query.strip()
+        if not stripped or not _SEARCHABLE_CHAR.search(stripped):
+            return ""
+        return '"' + stripped.replace('"', '""') + '"'
     return " OR ".join('"' + t.replace('"', '""') + '"' for t in tokens)
 
 
@@ -305,22 +336,25 @@ def search_chunks(conn: sqlite3.Connection, query: str, limit: int = 8, project_
     signals: dict[int, dict[str, Any]] = {}
 
     # 腿 A:原文 FTS(拉丁词/整段),与 M0 相同
-    try:
-        rows = conn.execute(
-            f"""
-            SELECT {_CHUNK_FIELDS},
-                   snippet(chunks_fts, 1, '<mark>', '</mark>', '...', 18) AS snippet,
-                   bm25(chunks_fts) AS rank
-            FROM chunks_fts
-            JOIN chunks ON chunks_fts.rowid = chunks.id
-            JOIN sources ON chunks.source_id = sources.id
-            WHERE chunks_fts MATCH ? AND sources.superseded = 0{scope}
-            ORDER BY rank LIMIT 50
-            """,
-            (_fts_query(q), *scope_params),
-        ).fetchall()
-    except sqlite3.OperationalError:
-        rows = []
+    fts_q = _fts_query(q)
+    rows = []
+    if fts_q:
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT {_CHUNK_FIELDS},
+                       snippet(chunks_fts, 1, '<mark>', '</mark>', '...', 18) AS snippet,
+                       bm25(chunks_fts) AS rank
+                FROM chunks_fts
+                JOIN chunks ON chunks_fts.rowid = chunks.id
+                JOIN sources ON chunks.source_id = sources.id
+                WHERE chunks_fts MATCH ? AND sources.superseded = 0{scope}
+                ORDER BY rank LIMIT 50
+                """,
+                (fts_q, *scope_params),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            rows = []
     leg_a: dict[int, float] = {}
     for r in rows:
         d = dict(r)

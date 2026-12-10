@@ -192,6 +192,46 @@ class RetrievalM1Tests(unittest.TestCase):
         self.assertTrue(hits, "带符号拉丁词应能召回结果")
         self.assertIn("fts", hits[0]["confidence_signals"]["legs"], "原文 FTS 腿不应静默失效")
 
+    def test_fts_query_safely_handles_punctuation_only_and_short_queries(self):
+        sys.path.insert(0, str(ROOT))
+        import retrieval
+        self.assertEqual(retrieval._fts_query("??? --- ()"), "")
+        self.assertEqual(retrieval._fts_query('a"b'), '"a""b"')
+        self.assertEqual(retrieval._fts_query("A"), '"A"')
+
+    def test_backfill_rebuilds_stale_vectors_when_embed_version_missing(self):
+        sys.path.insert(0, str(ROOT))
+        import retrieval
+        paragraphs = [
+            f"第{i}节:项目{i}的预算为{i * 77}万元,由团队{i}独立负责并按季度复核验收。"
+            for i in range(1, 25)
+        ]
+        self.upload("旧库升级测试.md", "# 旧库升级\n\n" + "\n\n".join(paragraphs))
+        with self._db() as conn:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT c.id, v.vector FROM chunks c JOIN chunk_vectors v ON v.chunk_id = c.id "
+                "WHERE c.title = ? ORDER BY c.chunk_index",
+                ("旧库升级测试.md",),
+            ).fetchall()
+            self.assertGreater(len(rows), 1)
+            # 模拟旧版 bug:所有 chunk 都被写入 chunk 0 的同一向量,且无 embed_version 标记
+            stale_blob = rows[0]["vector"]
+            for r in rows:
+                conn.execute("UPDATE chunk_vectors SET vector = ? WHERE chunk_id = ?", (stale_blob, r["id"]))
+            conn.execute("DELETE FROM settings WHERE key = ?", (retrieval._EMBED_VERSION_KEY,))
+            retrieval.backfill_indexes(conn)
+            conn.commit()
+            fixed_blobs = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT v.vector FROM chunks c JOIN chunk_vectors v ON v.chunk_id = c.id "
+                    "WHERE c.title = ? ORDER BY c.chunk_index",
+                    ("旧库升级测试.md",),
+                ).fetchall()
+            ]
+            self.assertEqual(len(set(fixed_blobs)), len(fixed_blobs), "升级回填应重新为每个 chunk 计算独立向量")
+
     def test_delete_source_cleans_indexes(self):
         uploaded = self.upload("员工手册.md", HANDBOOK)
         source_id = uploaded["source"]["id"]
